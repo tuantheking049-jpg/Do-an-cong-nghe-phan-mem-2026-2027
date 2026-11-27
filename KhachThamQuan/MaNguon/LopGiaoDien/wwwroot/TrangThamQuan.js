@@ -317,6 +317,10 @@ let isSeekingNarration = false;
 let narrationStartTimeout;
 let narrationPauseTimeout;
 let narrationResumeTimeout;
+let narrationProgressTimer = null;
+let narrationLastBoundaryTime = 0;
+let narrationEstimatedIndex = 0;
+let narrationLastTickTime = 0;
 let toastTimeout;
 let searchTimeout;
 
@@ -406,11 +410,75 @@ function updateNarrationSeek() {
   narrationSeek.value = String(Math.round(progress * Number(narrationSeek.max)));
 }
 
+function estimateCharsPerSecond(langCode, rate = 1.0) {
+  const base = String(langCode || "vi").toLowerCase().replace(/_/g, "-").split("-")[0];
+  let charsPerSec = 14.5;
+  if (["zh", "cn", "tw", "hk", "ja", "jp"].includes(base)) {
+    charsPerSec = 4.8;
+  } else if (["ko", "kr"].includes(base)) {
+    charsPerSec = 6.2;
+  } else if (["th", "km", "lo"].includes(base)) {
+    charsPerSec = 11.0;
+  }
+  const effectiveRate = Number.isFinite(rate) && rate > 0 ? rate : 1.0;
+  return charsPerSec * effectiveRate;
+}
+
+function stopNarrationProgressTimer() {
+  if (narrationProgressTimer !== null) {
+    clearInterval(narrationProgressTimer);
+    narrationProgressTimer = null;
+  }
+}
+
+function startNarrationProgressTimer(narration, startIndex) {
+  stopNarrationProgressTimer();
+  if (currentUtterance !== narration) return;
+
+  narrationEstimatedIndex = Math.max(currentNarrationIndex, startIndex);
+  narrationLastTickTime = performance.now();
+  const maxEstimatedIndex = Math.max(startIndex, currentNarrationText.length - 1);
+
+  narrationProgressTimer = setInterval(() => {
+    if (currentUtterance !== narration) {
+      stopNarrationProgressTimer();
+      return;
+    }
+
+    const now = performance.now();
+    if (isSeekingNarration || audioPlayer.classList.contains("paused")) {
+      narrationLastTickTime = now;
+      return;
+    }
+
+    // Nếu trình duyệt vừa bắn onboundary thật (charIndex > 0) trong 1.2s gần nhất thì nhường onboundary cập nhật
+    if (narrationLastBoundaryTime > 0 && now - narrationLastBoundaryTime < 1200) {
+      narrationLastTickTime = now;
+      return;
+    }
+
+    const elapsedSeconds = Math.max(0, (now - narrationLastTickTime) / 1000);
+    narrationLastTickTime = now;
+
+    const charsPerSec = estimateCharsPerSecond(currentNarrationLanguage, narration.rate || 1.0);
+    narrationEstimatedIndex = Math.min(narrationEstimatedIndex + elapsedSeconds * charsPerSec, maxEstimatedIndex);
+    const nextIndex = Math.round(narrationEstimatedIndex);
+    if (nextIndex !== currentNarrationIndex) {
+      currentNarrationIndex = nextIndex;
+      updateNarrationSeek();
+    }
+  }, 80);
+}
+
 function speakNarrationFromPosition() {
   if (!currentNarrationText) return;
   if (currentNarrationIndex >= currentNarrationText.length) currentNarrationIndex = 0;
 
-  const startIndex = currentNarrationIndex;
+  const startIndex = Math.max(0, Math.round(currentNarrationIndex));
+  currentNarrationIndex = startIndex;
+  narrationEstimatedIndex = startIndex;
+  narrationLastBoundaryTime = 0;
+
   const narration = new SpeechSynthesisUtterance(currentNarrationText.slice(startIndex));
   currentUtterance = narration;
   narration.lang = currentNarrationLanguage;
@@ -422,20 +490,38 @@ function speakNarrationFromPosition() {
     || availableVoices.find(voice =>
       voice.lang.toLowerCase().replace(/_/g, "-").split("-")[0] === requestedLanguage);
   if (matchingVoice) narration.voice = matchingVoice;
+  narration.onstart = () => {
+    if (currentUtterance !== narration) return;
+    narrationLastTickTime = performance.now();
+    if (narrationProgressTimer === null) {
+      startNarrationProgressTimer(narration, startIndex);
+    }
+  };
   narration.onboundary = event => {
     if (currentUtterance !== narration || isSeekingNarration || !Number.isFinite(event.charIndex)) return;
-    currentNarrationIndex = Math.min(startIndex + event.charIndex, currentNarrationText.length);
-    updateNarrationSeek();
+    // Chỉ coi là onboundary hoạt động khi charIndex thực sự nhích > 0 (tránh bị Google TTS bắn 1 lần ở 0 rồi đứng im)
+    if (event.charIndex > 0) {
+      narrationLastBoundaryTime = performance.now();
+    }
+    const nextIdx = Math.min(startIndex + event.charIndex, currentNarrationText.length);
+    if (nextIdx >= currentNarrationIndex || event.charIndex > 0) {
+      currentNarrationIndex = nextIdx;
+      narrationEstimatedIndex = currentNarrationIndex;
+      updateNarrationSeek();
+    }
   };
   narration.onend = () => {
     if (currentUtterance !== narration) return;
+    stopNarrationProgressTimer();
     currentNarrationIndex = currentNarrationText.length;
+    narrationEstimatedIndex = currentNarrationIndex;
     updateNarrationSeek();
     currentUtterance = null;
     setNarrationPaused(true);
   };
   narration.onerror = event => {
     if (currentUtterance !== narration) return;
+    stopNarrationProgressTimer();
     currentUtterance = null;
     setNarrationPaused(true);
     if (event.error !== "canceled" && event.error !== "interrupted") showToast(text("speechError"));
@@ -446,12 +532,15 @@ function speakNarrationFromPosition() {
     narrationStartTimeout = null;
     if (currentUtterance === narration && !audioPlayer.classList.contains("paused")) {
       window.speechSynthesis.speak(narration);
+      // Bắt đầu bộ đếm ngay khi gọi speak() để điện thoại/giọng cloud luôn chạy thanh ngay lập tức
+      startNarrationProgressTimer(narration, startIndex);
     }
   }, 100);
 }
 
 function cancelNarrationPlayback() {
   currentUtterance = null;
+  stopNarrationProgressTimer();
   clearTimeout(narrationStartTimeout);
   clearTimeout(narrationPauseTimeout);
   clearTimeout(narrationResumeTimeout);
@@ -463,17 +552,19 @@ function cancelNarrationPlayback() {
 
 async function pauseNarration() {
   if (!currentUtterance) return;
+  stopNarrationProgressTimer();
   try {
     const position = await fetchJson("/api/narration/pause", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        viTriKyTu: currentNarrationIndex,
+        viTriKyTu: Math.round(currentNarrationIndex),
         doDaiNoiDung: currentNarrationText.length
       })
     });
     if (!currentUtterance) return;
     currentNarrationIndex = position.viTriKyTu;
+    narrationEstimatedIndex = currentNarrationIndex;
   } catch (error) {
     console.error("Failed to pause narration.", error);
     showToast(text("speechError"));
@@ -500,6 +591,7 @@ function resumeNarration() {
     narrationPauseTimeout = null;
     window.speechSynthesis.resume();
     setNarrationPaused(false);
+    startNarrationProgressTimer(currentUtterance, currentNarrationIndex);
     const resumedUtterance = currentUtterance;
     narrationResumeTimeout = setTimeout(() => {
       narrationResumeTimeout = null;
@@ -852,6 +944,9 @@ narrationSeek.addEventListener("pointerup", () => {
   setTimeout(() => {
     isSeekingNarration = false;
   }, 100);
+});
+narrationSeek.addEventListener("pointercancel", () => {
+  isSeekingNarration = false;
 });
 narrationSeek.addEventListener("keydown", () => {
   isSeekingNarration = true;

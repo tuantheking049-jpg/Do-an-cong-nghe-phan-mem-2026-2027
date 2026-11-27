@@ -1107,6 +1107,20 @@ public class AdminDiaDiemController : ControllerBase
             return BadRequest(new { message = "Không thể xóa Tiếng Việt (vi) vì đây là ngôn ngữ thuyết minh gốc mặc định của hệ thống (Luồng 6a)!" });
         }
 
+        int usedCount = await _dbContext.MoTaDiaDiem
+            .CountAsync(m => m.LanguageCode.ToLower() == key &&
+                             m.Description != "" &&
+                             m.Description != EmptyNarrationPlaceholder &&
+                             m.Description != EmptyTranslationPlaceholder);
+
+        if (usedCount > 0)
+        {
+            return BadRequest(new
+            {
+                message = $"Từ chối xóa (Luồng 6a): Ngôn ngữ \"{existing.Name}\" ({key}) đang được {usedCount} bản dịch sử dụng! Hãy xóa các bản dịch của ngôn ngữ này ở mục Quản lý bản dịch trước hoặc chuyển trạng thái sang 'Tạm ngưng'."
+            });
+        }
+
         var translationRows = await _dbContext.MoTaDiaDiem
             .Where(m => m.LanguageCode.ToLower() == key)
             .ToListAsync();
