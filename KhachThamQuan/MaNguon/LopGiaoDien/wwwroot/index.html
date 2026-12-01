@@ -849,7 +849,7 @@
     // Giới hạn phiên truy cập 1 phút sau khi quét mã QR
     <script>
       (function () {
-        const SESSION_MS = 15 * 1000;
+        const SESSION_MS = 60 * 1000;
         const STORAGE_KEY = 'qr_session_expire_at';
         const params = new URLSearchParams(window.location.search);
 
