@@ -1055,7 +1055,7 @@
                 <div class="modal-body p-4">
                     <p class="text-muted small mb-3">Quét mã QR này bằng điện thoại để truy cập trang Khách tham quan (Định vị GPS & Nghe thuyết minh)</p>
                     <div class="d-inline-block p-3 border rounded-3 bg-white shadow-sm mb-3">
-                        <img id="qrImage" src="https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=https://scrimmage-container-gumminess.ngrok-free.dev/index.html" alt="QR Code" class="img-fluid" width="220">
+                        <img id="qrImage" src="https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=https://scrimmage-container-gumminess.ngrok-free.dev/index.html?qr=1" alt="QR Code" class="img-fluid" width="220">
                     </div>
                     <div class="text-start mt-2">
                         <label class="form-label small fw-medium text-secondary">Đường dẫn trang Khách tham quan (Dán link Ngrok vào đây):</label>
@@ -2632,8 +2632,9 @@
         // 8. CÁC TÍNH NĂNG PHỤ (MÃ QR, ĐIỀU HƯỚNG MENU, ĐĂNG XUẤT)
         // =========================================================================
         function updateQRCode() {
-            const url = document.getElementById('qrUrlInput').value.trim();
+            let url = document.getElementById('qrUrlInput ').value.trim();
             if (!url) return alert("Vui lòng nhập đường dẫn hợp lệ!");
+            const qrLink = url.includes('?') ? `${url}&qr=1` : `${url}?qr=1`;
             document.getElementById('qrImage').src = `https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=${encodeURIComponent(url)}`;
             alert("Đã tạo mã QR mới cho đường dẫn: " + url);
         }

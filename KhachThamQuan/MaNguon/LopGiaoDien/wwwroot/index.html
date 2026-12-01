@@ -845,5 +845,64 @@
             window.addEventListener('focus', syncUserLanguagesFromAdmin);
         })();
     </script>
+
+    // Giới hạn phiên truy cập 1 phút sau khi quét mã QR
+    <script>
+      (function () {
+        const SESSION_MS = 15 * 1000;
+        const STORAGE_KEY = 'qr_session_expire_at';
+        const params = new URLSearchParams(window.location.search);
+
+        if (params.get('qr') === '1') {
+          localStorage.setItem(STORAGE_KEY, String(Date.now() + SESSION_MS));
+          params.delete('qr');
+          const cleanUrl = window.location.pathname + (params.toString() ? '?' + params.toString() : '') + window.location.hash;
+          window.history.replaceState(null, '', cleanUrl);
+        }
+
+        function lockScreen() {
+          if (window.speechSynthesis) window.speechSynthesis.cancel();
+          localStorage.removeItem(STORAGE_KEY);
+          if (document.getElementById('qr-expired-overlay')) return;
+
+          const overlay = document.createElement('div');
+          overlay.id = 'qr-expired-overlay';
+          overlay.style.cssText = 'position:fixed;inset:0;z-index:999999;background:rgba(15,23,20,0.94);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;font-family:sans-serif;';
+          overlay.innerHTML = `
+            <div style="max-width:420px;background:#1e2b24;padding:32px 24px;border-radius:16px;box-shadow:0 20px 50px rgba(0,0,0,0.4);">
+              <h2 style="margin:0 0 12px;font-size:22px;color:#ffd166;">Hết phiên truy cập (1 phút)</h2>
+              <p style="margin:0;font-size:15px;line-height:1.6;color:#e2e8f0;">
+                Thời gian trải nghiệm của bạn đã hết.<br>Vui lòng <strong>quét lại mã QR</strong> để tiếp tục sử dụng hệ thống!
+              </p>
+            </div>`;
+          document.body.appendChild(overlay);
+        }
+
+        const badge = document.createElement('div');
+        badge.style.cssText = 'position:fixed;left:14px;bottom:14px;z-index:9999;background:#1f3124;color:#fff;padding:6px 12px;border-radius:999px;font-size:13px;font-family:sans-serif;box-shadow:0 4px 12px rgba(0,0,0,0.2);';
+        document.body.appendChild(badge);
+
+        function checkSession() {
+          const expireAt = Number(localStorage.getItem(STORAGE_KEY) || 0);
+          const remaining = expireAt - Date.now();
+          if (remaining <= 0) {
+            badge.remove();
+            lockScreen();
+            return false;
+          }
+          const sec = Math.ceil(remaining / 1000);
+          const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+          const ss = String(sec % 60).padStart(2, '0');
+          badge.textContent = `⏱ Phiên QR còn: ${mm}:${ss}`;
+          return true;
+        }
+
+        if (checkSession()) {
+          const timer = setInterval(() => {
+            if (!checkSession()) clearInterval(timer);
+          }, 1000);
+        }
+      })();
+    </script>
   </body>
 </html>
