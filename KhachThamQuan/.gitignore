@@ -3,3 +3,7 @@
 /publish/
 **/TestResults/
 /MaNguon/LopGiaoDien/App_Data/places.json
+/MaNguon/LopGiaoDien/wwwroot/audio/tts/*
+!/MaNguon/LopGiaoDien/wwwroot/audio/tts/.gitkeep
+/MaNguon/LopGiaoDien/wwwroot/audio/uploads/*
+!/MaNguon/LopGiaoDien/wwwroot/audio/uploads/.gitkeep

@@ -968,17 +968,17 @@
                                 </label>
                                 <input type="file" id="voiceFilePicker" class="d-none" accept=".mp3,.wav,.ogg,audio/*" onchange="handleAudioFilePick(this)">
                             </div>
-                            <small class="text-muted">Hệ thống kiểm tra định dạng hợp lệ (.mp3, .wav, .ogg) theo Luồng phụ 7a.</small>
+                            <small class="text-muted">Chỉ chấp nhận MP3, WAV hoặc OGG, tối đa 8 MB. File sẽ được tải lên máy chủ khi lưu.</small>
                         </div>
 
                         <!-- Bước 5 & 6: Nghe thử và Tạo lại âm thanh trước khi lưu -->
                         <div class="d-flex align-items-center justify-content-between p-2 bg-primary bg-opacity-10 rounded border border-primary border-opacity-25">
                             <span class="small fw-medium text-dark">
-                                <i class="bi bi-volume-up-fill text-primary me-1"></i>Kiểm tra chất lượng âm thanh trước khi lưu (Bước 6 & Luồng 6a):
+                                <i class="bi bi-volume-up-fill text-primary me-1"></i>Khi lưu cấu hình TTS, Azure Speech sẽ tạo MP3 vào audio/tts. Tệp tải lên được lưu vào audio/uploads.
                             </span>
                             <div class="d-flex gap-2">
                                 <button type="button" class="btn btn-sm btn-primary" onclick="previewVoiceInModal()">
-                                    <i class="bi bi-play-fill me-1"></i> Nghe thử / Tạo lại
+                                    <i class="bi bi-play-fill me-1"></i> Nghe thử trên máy
                                 </button>
                                 <button type="button" class="btn btn-sm btn-outline-secondary" onclick="stopAllVoicePlayback()">
                                     <i class="bi bi-stop-fill"></i> Dừng
@@ -2121,6 +2121,7 @@
         // =========================================================================
         let voicesData = [];
         let activeAudioElement = null;
+        let selectedVoiceAudioFile = null;
         let currentSpeechSessionId = 0; // Khóa phiên phát để không bị mất nút Dừng đỏ khi bấm Nghe liên tiếp
         let currentVoicePage = 1;
         const VOICE_PAGE_SIZE = 6; // Hiển thị 6 dòng mỗi trang
@@ -2209,13 +2210,20 @@
                     ? '<span class="badge bg-secondary">Bản nháp</span>'
                     : '<span class="badge bg-success">Đã công bố</span>';
 
+                const hasGeneratedTtsFile = item.sourceType === 'TTS'
+                    && item.audioUrl
+                    && item.audioUrl.startsWith('/audio/tts/');
                 const methodBadge = item.sourceType === 'Upload'
                     ? '<span class="badge bg-warning text-dark"><i class="bi bi-file-earmark-music me-1"></i>Tệp tải lên</span>'
-                    : '<span class="badge bg-info text-dark"><i class="bi bi-soundwave me-1"></i>TTS Tự động</span>';
+                    : hasGeneratedTtsFile
+                        ? '<span class="badge bg-info text-dark"><i class="bi bi-soundwave me-1"></i>TTS - Đã tạo MP3</span>'
+                        : '<span class="badge bg-secondary"><i class="bi bi-soundwave me-1"></i>TTS - Chưa có MP3</span>';
 
                 const configDetails = item.sourceType === 'Upload'
                     ? `<div class="fw-medium text-dark">${item.voiceName}</div><small class="text-muted text-truncate d-block" style="max-width: 240px;">${item.audioUrl}</small>`
-                    : `<div class="fw-medium text-dark">${item.voiceName}</div><small class="text-muted">Tốc độ: <strong>${item.speechRate}x</strong> | Cao độ: <strong>${item.pitch}</strong></small>`;
+                    : hasGeneratedTtsFile
+                        ? `<div class="fw-medium text-dark">${item.voiceName}</div><small class="text-muted text-truncate d-block" style="max-width: 240px;" title="${item.audioUrl}">${item.audioUrl}</small><small class="text-muted">Tốc độ: <strong>${item.speechRate}x</strong> | Cao độ: <strong>${item.pitch}</strong></small>`
+                        : `<div class="fw-medium text-dark">${item.voiceName}</div><small class="text-warning-emphasis">Chưa tạo file. Nhấn Sửa → Xác nhận lưu để tạo MP3.</small>`;
 
                 const safePlaceId = (item.diaDiemId || '').replace(/'/g, "\\'");
                 const safePlaceName = (item.diaDiemName || '').replace(/'/g, "\\'");
@@ -2351,7 +2359,8 @@
             const found = voicesData.find(v => v.diaDiemId === diaDiemId && v.languageCode === langCode);
             if (!found) return;
 
-            if (found.sourceType === 'Upload' && found.audioUrl && found.audioUrl.startsWith('data:audio/')) {
+            if (found.audioUrl
+                && (found.sourceType === 'Upload' || found.audioUrl.startsWith('/audio/tts/'))) {
                 stopAllVoicePlayback();
                 const sessionId = ++currentSpeechSessionId;
                 activeAudioElement = new Audio(found.audioUrl);
@@ -2396,9 +2405,22 @@
         }
 
         function handleAudioFilePick(inputEl) {
+            selectedVoiceAudioFile = null;
             if (!inputEl.files || inputEl.files.length === 0) return;
             const file = inputEl.files[0];
-            document.getElementById('voiceAudioUrlInput').value = `/audio/${file.name}`;
+            if (!/\.(mp3|wav|ogg)$/i.test(file.name)) {
+                showVoiceError("Chỉ chấp nhận tệp .mp3, .wav hoặc .ogg.");
+                inputEl.value = "";
+                return;
+            }
+            if (file.size > 8 * 1024 * 1024) {
+                showVoiceError("Tệp âm thanh vượt quá 8 MB. Vui lòng chọn tệp nhỏ hơn.");
+                inputEl.value = "";
+                return;
+            }
+            hideVoiceError();
+            selectedVoiceAudioFile = file;
+            document.getElementById('voiceAudioUrlInput').value = file.name;
         }
 
         function getTextForPlaceAndLang(placeId, langCode) {
@@ -2416,13 +2438,17 @@
         function populateVoiceOptionsForLang(langCode, selectedVoiceName) {
             const voiceSelect = document.getElementById('voiceNameSelect');
             const presets = {
-                vi: ["Google Tiếng Việt (vi-VN)", "Microsoft HoaiMy Online (Nữ)", "Microsoft NamMinh Online (Nam)"],
-                en: ["Google US English (en-US)", "Microsoft Jenny Online (en-US)", "Google UK English (en-GB)"],
-                fr: ["Google Français (fr-FR)", "Microsoft Denise Online (fr-FR)"],
-                ja: ["Google 日本語 (ja-JP)", "Microsoft Nanami Online (ja-JP)"],
-                jp: ["Google 日本語 (ja-JP)", "Microsoft Nanami Online (ja-JP)"]
+                vi: ["vi-VN-HoaiMyNeural"],
+                en: ["en-US-JennyNeural"],
+                fr: ["fr-FR-DeniseNeural"],
+                ja: ["ja-JP-NanamiNeural"],
+                jp: ["ja-JP-NanamiNeural"],
+                ko: ["ko-KR-SunHiNeural"],
+                kr: ["ko-KR-SunHiNeural"],
+                zh: ["zh-CN-XiaoxiaoNeural"],
+                cn: ["zh-CN-XiaoxiaoNeural"]
             };
-            const options = presets[langCode] || [`Google TTS (${langCode})`];
+            const options = presets[langCode] || [`Azure voice not configured (${langCode})`];
             if (selectedVoiceName && !options.includes(selectedVoiceName)) {
                 options.unshift(selectedVoiceName);
             }
@@ -2478,6 +2504,8 @@
 
         function openCreateVoiceModal() {
             hideVoiceError();
+            selectedVoiceAudioFile = null;
+            document.getElementById('voiceFilePicker').value = "";
             document.getElementById('voiceModalLabel').innerText = "Tạo mới / Cấu hình giọng đọc thuyết minh";
             document.getElementById('isVoiceEditMode').value = "false";
 
@@ -2495,6 +2523,8 @@
             const found = voicesData.find(v => v.diaDiemId === diaDiemId && v.languageCode === langCode);
             if (!found) return;
             hideVoiceError();
+            selectedVoiceAudioFile = null;
+            document.getElementById('voiceFilePicker').value = "";
 
             document.getElementById('voiceModalLabel').innerText = `Cập nhật giọng đọc: ${found.diaDiemName} (${found.languageName})`;
             document.getElementById('isVoiceEditMode').value = "true";
@@ -2544,7 +2574,7 @@
             viewVoiceModal.show();
         }
 
-        function saveVoiceConfig() {
+        async function saveVoiceConfig() {
             hideVoiceError();
             stopAllVoicePlayback();
 
@@ -2556,7 +2586,7 @@
                 : document.getElementById('voiceNameSelect').value;
             const rate = parseFloat(document.getElementById('voiceRateInput').value) || 1.0;
             const pitch = parseFloat(document.getElementById('voicePitchInput').value) || 1.0;
-            const audioUrl = document.getElementById('voiceAudioUrlInput').value.trim();
+            let audioUrl = document.getElementById('voiceAudioUrlInput').value.trim();
             const status = document.getElementById('voiceStatusSelect').value;
 
             const text = getTextForPlaceAndLang(placeId, langCode);
@@ -2566,8 +2596,10 @@
             }
 
             if (sourceType === 'Upload') {
-                const validExt = /\.(mp3|wav|ogg)$/i.test(audioUrl) || audioUrl.startsWith('data:audio/');
-                if (!audioUrl || !validExt) {
+                const validExt = /\.(mp3|wav|ogg)$/i.test(audioUrl)
+                    || audioUrl.startsWith('data:audio/')
+                    || audioUrl.startsWith('/audio/uploads/');
+                if (!selectedVoiceAudioFile && (!audioUrl || !validExt)) {
                     showVoiceError("Tệp âm thanh không hợp lệ (Chỉ hỗ trợ định dạng .mp3, .wav, .ogg)! Hệ thống từ chối lưu (Luồng 7a).");
                     return;
                 }
@@ -2580,33 +2612,59 @@
                 return;
             }
 
-            fetch(`${API_LANDMARKS_URL}/voices`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    diaDiemId: placeId,
-                    languageCode: langCode,
-                    sourceType: sourceType,
-                    voiceName: voiceName,
-                    speechRate: rate,
-                    pitch: pitch,
-                    audioUrl: audioUrl,
-                    status: status
-                })
-            })
-            .then(async res => {
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(data.message || "Lưu cấu hình âm thanh thất bại (Luồng 7a)!");
-                return data;
-            })
-            .then(data => {
+            let uploadedAudioUrl = null;
+            try {
+                if (sourceType === 'Upload' && selectedVoiceAudioFile) {
+                    const formData = new FormData();
+                    formData.append('file', selectedVoiceAudioFile);
+                    const uploadResponse = await fetch(`${API_LANDMARKS_URL}/voices/audio-upload`, {
+                        method: 'POST',
+                        body: formData
+                    });
+                    const uploadResult = await uploadResponse.json().catch(() => ({}));
+                    if (!uploadResponse.ok) {
+                        throw new Error(uploadResult.message || "Tải tệp âm thanh lên thất bại.");
+                    }
+                    audioUrl = uploadResult.audioUrl;
+                    uploadedAudioUrl = audioUrl;
+                    document.getElementById('voiceAudioUrlInput').value = audioUrl;
+                }
+
+                const response = await fetch(`${API_LANDMARKS_URL}/voices`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        diaDiemId: placeId,
+                        languageCode: langCode,
+                        sourceType: sourceType,
+                        voiceName: voiceName,
+                        speechRate: rate,
+                        pitch: pitch,
+                        audioUrl: audioUrl,
+                        status: status
+                    })
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) {
+                    throw new Error(data.message || "Lưu cấu hình âm thanh thất bại (Luồng 7a)!");
+                }
                 alert(data.message);
+                selectedVoiceAudioFile = null;
+                document.getElementById('voiceFilePicker').value = "";
                 voiceModal.hide();
                 fetchVoicesFromDB();
-            })
-            .catch(err => {
-                showVoiceError(err.message);
-            });
+            } catch (error) {
+                if (uploadedAudioUrl) {
+                    try {
+                        await fetch(`${API_LANDMARKS_URL}/voices/audio-upload?audioUrl=${encodeURIComponent(uploadedAudioUrl)}`, {
+                            method: 'DELETE'
+                        });
+                    } catch (cleanupError) {
+                        console.error("Could not remove the unused uploaded audio file.", cleanupError);
+                    }
+                }
+                showVoiceError(error.message || "Lưu cấu hình âm thanh thất bại.");
+            }
         }
 
         function confirmDeleteVoice(diaDiemId, diaDiemName, langCode, langName) {

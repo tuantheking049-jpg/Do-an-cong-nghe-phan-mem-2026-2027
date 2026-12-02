@@ -323,6 +323,12 @@ let narrationEstimatedIndex = 0;
 let narrationLastTickTime = 0;
 let toastTimeout;
 let searchTimeout;
+let uploadedNarration = null;
+let narrationVoiceConfig = null;
+let uploadedNarrationUrl = "";
+let narrationListenPending = false;
+let narrationListenPlaceId = "";
+let narrationPlaybackId = 0;
 
 function text(key) {
   return translations[language]?.[key] ?? translations.en[key] ?? key;
@@ -480,8 +486,11 @@ function speakNarrationFromPosition() {
   narrationLastBoundaryTime = 0;
 
   const narration = new SpeechSynthesisUtterance(currentNarrationText.slice(startIndex));
+  const playbackId = narrationPlaybackId;
   currentUtterance = narration;
   narration.lang = currentNarrationLanguage;
+  narration.rate = Number(narrationVoiceConfig?.speechRate) || 1.0;
+  narration.pitch = Number(narrationVoiceConfig?.pitch) || 1.0;
   const requestedLocale = currentNarrationLanguage.toLowerCase().replace(/_/g, "-");
   const requestedLanguage = requestedLocale.split("-")[0];
   const availableVoices = window.speechSynthesis.getVoices();
@@ -492,6 +501,7 @@ function speakNarrationFromPosition() {
   if (matchingVoice) narration.voice = matchingVoice;
   narration.onstart = () => {
     if (currentUtterance !== narration) return;
+    recordNarrationListen(playbackId);
     narrationLastTickTime = performance.now();
     if (narrationProgressTimer === null) {
       startNarrationProgressTimer(narration, startIndex);
@@ -539,6 +549,7 @@ function speakNarrationFromPosition() {
 }
 
 function cancelNarrationPlayback() {
+  narrationPlaybackId++;
   currentUtterance = null;
   stopNarrationProgressTimer();
   clearTimeout(narrationStartTimeout);
@@ -547,13 +558,67 @@ function cancelNarrationPlayback() {
   narrationStartTimeout = null;
   narrationPauseTimeout = null;
   narrationResumeTimeout = null;
-  window.speechSynthesis.cancel();
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  if (uploadedNarration) {
+    uploadedNarration.pause();
+    uploadedNarration.currentTime = 0;
+    uploadedNarration = null;
+  }
+}
+
+function playUploadedNarration(audioUrl) {
+  cancelNarrationPlayback();
+  uploadedNarrationUrl = audioUrl;
+  const audio = new Audio(audioUrl);
+  const playbackId = narrationPlaybackId;
+  uploadedNarration = audio;
+  audio.preload = "auto";
+  audio.ontimeupdate = () => {
+    if (uploadedNarration !== audio || !Number.isFinite(audio.duration)) return;
+    const progress = audio.duration
+      ? audio.currentTime / audio.duration
+      : 0;
+    currentNarrationIndex = Math.round(progress * currentNarrationText.length);
+    updateNarrationSeek();
+  };
+  audio.onended = () => {
+    if (uploadedNarration !== audio) return;
+    stopNarrationProgressTimer();
+    currentNarrationIndex = currentNarrationText.length;
+    updateNarrationSeek();
+    setNarrationPaused(true);
+  };
+  audio.onerror = () => {
+    if (uploadedNarration === audio) showToast(text("speechError"));
+  };
+  setNarrationPaused(false);
+  audio.play()
+    .then(() => recordNarrationListen(playbackId))
+    .catch(() => showToast(text("speechError")));
+}
+
+function recordNarrationListen(playbackId) {
+  if (playbackId !== narrationPlaybackId || !narrationListenPending || !narrationListenPlaceId) return;
+  const placeId = narrationListenPlaceId;
+  narrationListenPending = false;
+  fetch(`/api/thongke/tang-nghe/${encodeURIComponent(placeId)}`, {
+    method: "POST",
+    keepalive: true
+  }).then(response => {
+    if (!response.ok) throw new Error(`Listen count update failed (${response.status}).`);
+  }).catch(error => console.error(error));
 }
 
 async function pauseNarration() {
-  if (!currentUtterance) return;
+  if (!currentUtterance && !uploadedNarration) return;
   stopNarrationProgressTimer();
   try {
+    if (uploadedNarration && Number.isFinite(uploadedNarration.duration)) {
+      const progress = uploadedNarration.duration
+        ? uploadedNarration.currentTime / uploadedNarration.duration
+        : 0;
+      currentNarrationIndex = Math.round(progress * currentNarrationText.length);
+    }
     const position = await fetchJson("/api/narration/pause", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -562,7 +627,7 @@ async function pauseNarration() {
         doDaiNoiDung: currentNarrationText.length
       })
     });
-    if (!currentUtterance) return;
+    if (!currentUtterance && !uploadedNarration) return;
     currentNarrationIndex = position.viTriKyTu;
     narrationEstimatedIndex = currentNarrationIndex;
   } catch (error) {
@@ -573,12 +638,13 @@ async function pauseNarration() {
 
   clearTimeout(narrationStartTimeout);
   narrationStartTimeout = null;
-  window.speechSynthesis.pause();
+  if (uploadedNarration) uploadedNarration.pause();
+  else window.speechSynthesis.pause();
   setNarrationPaused(true);
   const pausedUtterance = currentUtterance;
   narrationPauseTimeout = setTimeout(() => {
     narrationPauseTimeout = null;
-    if (currentUtterance === pausedUtterance && !window.speechSynthesis.paused) {
+    if (uploadedNarration ? !uploadedNarration.paused : (currentUtterance === pausedUtterance && !window.speechSynthesis.paused)) {
       cancelNarrationPlayback();
       setNarrationPaused(true);
     }
@@ -586,6 +652,12 @@ async function pauseNarration() {
 }
 
 function resumeNarration() {
+  if (uploadedNarration) {
+    clearTimeout(narrationPauseTimeout);
+    narrationPauseTimeout = null;
+    uploadedNarration.play().then(() => setNarrationPaused(false)).catch(() => showToast(text("speechError")));
+    return;
+  }
   if (currentUtterance && window.speechSynthesis.paused) {
     clearTimeout(narrationPauseTimeout);
     narrationPauseTimeout = null;
@@ -621,7 +693,11 @@ async function replayNarrationFromStart() {
   currentNarrationIndex = position.viTriKyTu;
   updateNarrationSeek();
   setNarrationPaused(true);
-  speakNarrationFromPosition();
+  if (uploadedNarrationUrl) {
+    playUploadedNarration(uploadedNarrationUrl);
+  } else {
+    speakNarrationFromPosition();
+  }
 }
 
 function categoryLabel(category) {
@@ -826,24 +902,39 @@ async function loadPlaces() {
 }
 
 async function startNarration(id, countListen = true) {
-  if (!("speechSynthesis" in window) || !("SpeechSynthesisUtterance" in window)) {
-    showToast(text("speechUnavailable"));
-    return;
-  }
-
+  cancelNarrationPlayback();
+  narrationListenPending = false;
   try {
-    if (countListen) {
-      fetch(`/api/thongke/tang-nghe/${encodeURIComponent(id)}`, {
-        method: "POST",
-        keepalive: true
-      }).then(response => {
-        if (!response.ok) throw new Error(`Listen count update failed (${response.status}).`);
-      }).catch(error => console.error(error));
-    }
-
     const narration = await fetchJson(`/api/narration/${encodeURIComponent(id)}?language=${language}`);
     const place = narration.diaDiem;
-    cancelNarrationPlayback();
+    const voiceConfigs = await fetchJson("/api/admin/landmarks/voices");
+    narrationVoiceConfig = voiceConfigs.find(config =>
+      config.diaDiemId === id
+      && String(config.languageCode).toLowerCase() === language);
+
+    if (narrationVoiceConfig?.status === "Bản nháp"
+      || place.description === "(Nội dung thuyết minh đang chờ công bố)") {
+      showToast(text("draftAudioMessage"));
+      return;
+    }
+
+    const configuredAudioUrl = narrationVoiceConfig?.audioUrl?.trim();
+    const uploadedUrl = narrationVoiceConfig?.sourceType === "Upload"
+      ? configuredAudioUrl
+      : configuredAudioUrl?.startsWith("/audio/tts/")
+        ? configuredAudioUrl
+        : "";
+    if (narrationVoiceConfig?.sourceType === "Upload" && !uploadedUrl) {
+      audioPlayer.hidden = true;
+      showToast(text("speechError"));
+      return;
+    }
+    if (!uploadedUrl && (!("speechSynthesis" in window) || !("SpeechSynthesisUtterance" in window))) {
+      audioPlayer.hidden = true;
+      showToast(text("speechUnavailable"));
+      return;
+    }
+
     currentLandmark = place;
     currentNarrationText = place.description;
     currentNarrationLanguage = narration.maGiongDoc;
@@ -853,7 +944,12 @@ async function startNarration(id, countListen = true) {
     document.querySelector("#player-language").textContent = text("languageNames")[language];
     document.querySelector("#player-art").style.backgroundImage = `url("${place.imageUrl}")`;
     audioPlayer.hidden = false;
-    speakNarrationFromPosition();
+
+    uploadedNarrationUrl = uploadedUrl || "";
+    narrationListenPending = countListen;
+    narrationListenPlaceId = id;
+    if (uploadedUrl) playUploadedNarration(uploadedUrl);
+    else speakNarrationFromPosition();
   } catch (error) {
     console.error("Failed to start narration.", error);
     showToast(text("detailError"));
@@ -962,6 +1058,13 @@ narrationSeek.addEventListener("change", () => {
   isSeekingNarration = false;
 
   if (!currentNarrationText) return;
+  if (uploadedNarration) {
+    if (!Number.isFinite(uploadedNarration.duration)) return;
+    uploadedNarration.currentTime = progress * uploadedNarration.duration;
+    currentNarrationIndex = targetIndex;
+    updateNarrationSeek();
+    return;
+  }
   cancelNarrationPlayback();
   currentNarrationIndex = targetIndex;
   updateNarrationSeek();
@@ -974,6 +1077,8 @@ narrationSeek.addEventListener("change", () => {
 
 document.querySelector("#player-close").addEventListener("click", () => {
   cancelNarrationPlayback();
+  uploadedNarrationUrl = "";
+  narrationVoiceConfig = null;
   audioPlayer.hidden = true;
   currentLandmark = null;
   currentNarrationText = "";
@@ -988,6 +1093,8 @@ document.addEventListener("keydown", event => {
   }
   if (event.key === "Escape" && !audioPlayer.hidden) {
     cancelNarrationPlayback();
+    uploadedNarrationUrl = "";
+    narrationVoiceConfig = null;
     audioPlayer.hidden = true;
     currentLandmark = null;
     currentNarrationText = "";

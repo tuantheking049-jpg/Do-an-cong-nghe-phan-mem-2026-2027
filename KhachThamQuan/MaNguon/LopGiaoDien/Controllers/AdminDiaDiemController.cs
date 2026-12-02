@@ -8,6 +8,8 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.AspNetCore.Hosting;
+using VisitorGuide.Api.Services;
 using VisitorGuide.Controllers;
 using VisitorGuide.Infrastructure;
 using VisitorGuide.Infrastructure.Entities;
@@ -107,6 +109,8 @@ public class AdminDiaDiemController : ControllerBase
 {
     private readonly VisitorGuideDbContext _dbContext;
     private readonly SqlServerRelationalStore _relationalStore;
+    private readonly IWebHostEnvironment _environment;
+    private readonly AzureSpeechAudioGenerator _speechAudioGenerator;
     private const string EmptyNarrationPlaceholder = "(Chưa có nội dung thuyết minh)";
 
     private const string EmptyTranslationPlaceholder = "(Chưa có bản dịch)";
@@ -139,10 +143,14 @@ public class AdminDiaDiemController : ControllerBase
 
     public AdminDiaDiemController(
         VisitorGuideDbContext dbContext,
-        SqlServerRelationalStore relationalStore)
+        SqlServerRelationalStore relationalStore,
+        IWebHostEnvironment environment,
+        AzureSpeechAudioGenerator speechAudioGenerator)
     {
         _dbContext = dbContext;
         _relationalStore = relationalStore;
+        _environment = environment;
+        _speechAudioGenerator = speechAudioGenerator;
     }
 
     [HttpGet("qr-targets")]
@@ -1406,6 +1414,86 @@ public class AdminDiaDiemController : ControllerBase
         };
     }
 
+    private string GetAudioFolder(string folder) =>
+        Path.Combine(_environment.WebRootPath ?? Path.Combine(_environment.ContentRootPath, "wwwroot"), "audio", folder);
+
+    private void DeleteStoredAudio(string? audioUrl)
+    {
+        var folder = audioUrl?.StartsWith("/audio/uploads/", StringComparison.OrdinalIgnoreCase) == true
+            ? "uploads"
+            : audioUrl?.StartsWith("/audio/tts/", StringComparison.OrdinalIgnoreCase) == true
+                ? "tts"
+                : null;
+        if (folder is null)
+        {
+            return;
+        }
+
+        var prefix = $"/audio/{folder}/";
+        var fileName = audioUrl![prefix.Length..];
+        if (fileName != Path.GetFileName(fileName)
+            || !Guid.TryParseExact(Path.GetFileNameWithoutExtension(fileName), "N", out _)
+            || !new[] { ".mp3", ".wav", ".ogg" }.Contains(Path.GetExtension(fileName), StringComparer.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var filePath = Path.Combine(GetAudioFolder(folder), fileName);
+        if (System.IO.File.Exists(filePath))
+        {
+            System.IO.File.Delete(filePath);
+        }
+    }
+
+    [HttpPost("voices/audio-upload")]
+    [RequestSizeLimit(9 * 1024 * 1024)]
+    public async Task<IActionResult> UploadVoiceAudio(
+        [FromForm] IFormFile? file,
+        CancellationToken cancellationToken)
+    {
+        if (file is null || file.Length == 0)
+        {
+            return BadRequest(new { message = "Vui lòng chọn tệp âm thanh." });
+        }
+
+        const long maxFileSize = 8 * 1024 * 1024;
+        if (file.Length > maxFileSize)
+        {
+            return BadRequest(new { message = "Tệp âm thanh không được vượt quá 8 MB." });
+        }
+
+        var extension = Path.GetExtension(file.FileName);
+        if (!new[] { ".mp3", ".wav", ".ogg" }.Contains(extension, StringComparer.OrdinalIgnoreCase))
+        {
+            return BadRequest(new { message = "Chỉ chấp nhận tệp .mp3, .wav hoặc .ogg." });
+        }
+
+        var folder = GetAudioFolder("uploads");
+        Directory.CreateDirectory(folder);
+        var fileName = $"{Guid.NewGuid():N}{extension.ToLowerInvariant()}";
+        var filePath = Path.Combine(folder, fileName);
+
+        await using (var stream = new FileStream(
+            filePath,
+            FileMode.CreateNew,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 81920,
+            useAsync: true))
+        {
+            await file.CopyToAsync(stream, cancellationToken);
+        }
+
+        return Ok(new { audioUrl = $"/audio/uploads/{fileName}" });
+    }
+
+    [HttpDelete("voices/audio-upload")]
+    public IActionResult DeleteVoiceAudio([FromQuery] string audioUrl)
+    {
+        DeleteStoredAudio(audioUrl);
+        return NoContent();
+    }
+
     // 1. GET: Lấy danh sách âm thanh thuyết minh (Tự động sinh cho TẤT CẢ ngôn ngữ có văn bản)
     [HttpGet("voices")]
     [AllowAnonymous]
@@ -1466,7 +1554,9 @@ public class AdminDiaDiemController : ControllerBase
 
     // 2. POST: Tạo mới hoặc cập nhật giọng đọc / tệp âm thanh thuyết minh
     [HttpPost("voices")]
-    public async Task<IActionResult> SaveVoice([FromBody] AdminVoiceRequest request)
+    public async Task<IActionResult> SaveVoice(
+        [FromBody] AdminVoiceRequest request,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.DiaDiemId) || string.IsNullOrWhiteSpace(request.LanguageCode))
         {
@@ -1532,12 +1622,80 @@ public class AdminDiaDiemController : ControllerBase
             ? "Bản nháp"
             : "Đã công bố";
 
+        string? generatedAudioUrl = null;
+        string voiceName = string.IsNullOrWhiteSpace(request.VoiceName)
+            ? GetDefaultVoiceName(langCode)
+            : request.VoiceName.Trim();
+        if (sourceType == "TTS")
+        {
+            string azureVoiceName;
+            try
+            {
+                azureVoiceName = AzureSpeechAudioGenerator.GetVoiceName(langCode);
+            }
+            catch (NotSupportedException exception)
+            {
+                return BadRequest(new { message = exception.Message });
+            }
+
+            var voiceLocale = GetLanguageInfo(langCode)?.VoiceLocale;
+            byte[] generatedAudio;
+            try
+            {
+                generatedAudio = await _speechAudioGenerator.GenerateMp3Async(
+                    descEntity.Description,
+                    langCode,
+                    voiceLocale ?? langCode,
+                    rate,
+                    pitch,
+                    cancellationToken);
+            }
+            catch (InvalidOperationException exception)
+            {
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                {
+                    message = exception.Message
+                });
+            }
+            catch (NotSupportedException exception)
+            {
+                return BadRequest(new { message = exception.Message });
+            }
+            catch (ArgumentException exception)
+            {
+                return BadRequest(new { message = exception.Message });
+            }
+            catch (HttpRequestException)
+            {
+                return StatusCode(StatusCodes.Status502BadGateway, new
+                {
+                    message = "Azure Speech không thể tạo tệp âm thanh. Kiểm tra cấu hình vùng và gói dịch vụ rồi thử lại."
+                });
+            }
+            catch (InvalidDataException)
+            {
+                return StatusCode(StatusCodes.Status502BadGateway, new
+                {
+                    message = "Azure Speech trả về dữ liệu âm thanh không hợp lệ."
+                });
+            }
+
+            var folder = GetAudioFolder("tts");
+            Directory.CreateDirectory(folder);
+            var fileName = $"{Guid.NewGuid():N}.mp3";
+            var filePath = Path.Combine(folder, fileName);
+            await System.IO.File.WriteAllBytesAsync(filePath, generatedAudio, cancellationToken);
+            generatedAudioUrl = $"/audio/tts/{fileName}";
+            audioUrl = generatedAudioUrl;
+            voiceName = azureVoiceName;
+        }
+
         string key = GetTransKey(placeId, langCode);
         _deletedVoiceKeys.TryRemove(key, out _);
 
-        int orderIdx = _voicesByKey.TryGetValue(key, out var existing)
-            ? existing.OrderIndex
-            : _nextVoiceOrder++;
+        var hadPreviousVoice = _voicesByKey.TryGetValue(key, out var previousVoice);
+        string? previousAudioUrl = previousVoice?.AudioUrl;
+        int orderIdx = previousVoice?.OrderIndex ?? _nextVoiceOrder++;
 
         _voicesByKey[key] = new AdminVoiceItem
         {
@@ -1545,7 +1703,7 @@ public class AdminDiaDiemController : ControllerBase
             DiaDiemId = placeId,
             LanguageCode = langCode,
             SourceType = sourceType,
-            VoiceName = string.IsNullOrWhiteSpace(request.VoiceName) ? GetDefaultVoiceName(langCode) : request.VoiceName.Trim(),
+            VoiceName = voiceName,
             SpeechRate = rate,
             Pitch = pitch,
             AudioUrl = audioUrl,
@@ -1553,11 +1711,36 @@ public class AdminDiaDiemController : ControllerBase
             OrderIndex = orderIdx
         };
 
-        await SaveStateToDatabaseAsync();
+        try
+        {
+            await SaveStateToDatabaseAsync(cancellationToken);
+        }
+        catch
+        {
+            if (hadPreviousVoice && previousVoice is not null)
+            {
+                _voicesByKey[key] = previousVoice;
+            }
+            else
+            {
+                _voicesByKey.TryRemove(key, out _);
+            }
+            DeleteStoredAudio(generatedAudioUrl);
+            throw;
+        }
+
+        if (!string.Equals(previousAudioUrl, audioUrl, StringComparison.Ordinal)
+            && !_voicesByKey.Values.Any(voice =>
+                string.Equals(voice.AudioUrl, previousAudioUrl, StringComparison.Ordinal)))
+        {
+            DeleteStoredAudio(previousAudioUrl);
+        }
 
         return Ok(new
         {
-            message = $"Đã lưu cấu hình âm thanh thuyết minh ({langCode.ToUpperInvariant()}) cho \"{place.Name}\" thành công!"
+            message = generatedAudioUrl is not null
+                ? $"Đã tạo MP3 TTS và lưu cấu hình cho \"{place.Name}\" ({langCode.ToUpperInvariant()}) tại {generatedAudioUrl}."
+                : $"Đã lưu cấu hình âm thanh thuyết minh ({langCode.ToUpperInvariant()}) cho \"{place.Name}\" thành công!"
         });
     }
 
@@ -1566,13 +1749,18 @@ public class AdminDiaDiemController : ControllerBase
     public async Task<IActionResult> DeleteVoice(string diaDiemId, string langCode)
     {
         string key = GetTransKey(diaDiemId, langCode);
-        if (!_voicesByKey.TryRemove(key, out _))
+        if (!_voicesByKey.TryRemove(key, out var voice))
         {
             return NotFound(new { message = "Không tìm thấy cấu hình âm thanh cần xóa!" });
         }
 
         _deletedVoiceKeys[key] = true;
         await SaveStateToDatabaseAsync();
+        if (!_voicesByKey.Values.Any(item =>
+            string.Equals(item.AudioUrl, voice.AudioUrl, StringComparison.Ordinal)))
+        {
+            DeleteStoredAudio(voice.AudioUrl);
+        }
         return Ok(new { message = "Đã xóa âm thanh thuyết minh thành công!" });
     }
 

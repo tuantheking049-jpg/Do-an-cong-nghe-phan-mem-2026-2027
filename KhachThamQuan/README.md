@@ -85,8 +85,26 @@ Chọn `ThamQuanSocTrang.Web` làm startup project trong IDE. `LopNghiepVu` và 
 - `POST /api/narration/replay`
 - `GET /health`
 
-Ngôn ngữ: `vi`, `en`, `fr`. Bộ đọc thuyết minh sử dụng Web Speech API của trình duyệt; khả năng phát giọng nói tùy thuộc hệ điều hành và trình duyệt.
+Ngôn ngữ mặc định: `vi`, `en`, `fr`. Cấu hình TTS mới được tổng hợp thành MP3 qua Azure Speech; các cấu hình cũ chưa có file MP3 vẫn dùng Web Speech API của trình duyệt làm phương án dự phòng.
 Lệnh tạm dừng nhận vị trí hiện tại và độ dài nội dung, ví dụ `{"viTriKyTu":120,"doDaiNoiDung":850}`; lớp nghiệp vụ kiểm tra vị trí trước khi trình duyệt tạm dừng phát.
+
+### Lưu trữ âm thanh
+
+- `MaNguon/LopGiaoDien/wwwroot/audio/tts` lưu các MP3 được tạo bằng Azure Speech khi Admin lưu cấu hình TTS. Khách nghe file đã tạo; cấu hình TTS cũ chưa có file vẫn dùng Web Speech API làm fallback.
+- `MaNguon/LopGiaoDien/wwwroot/audio/uploads` lưu tệp MP3, WAV hoặc OGG do Admin tải lên. Tệp được lưu trên máy chủ, còn đường dẫn được lưu trong cấu hình `Audio_Files`.
+- Muốn tạo TTS, cấu hình biến môi trường `Speech__Azure__Key` và `Speech__Azure__Region` trước khi chạy ứng dụng; không lưu subscription key vào Git. Nội dung thuyết minh được gửi đến Azure Speech để tổng hợp.
+- Cấu hình trong PowerShell rồi khởi động ứng dụng trong cùng terminal:
+
+  ```powershell
+  $secureKey = Read-Host "Azure Speech key" -AsSecureString
+  $env:Speech__Azure__Key = (New-Object System.Net.NetworkCredential("", $secureKey)).Password
+  $env:Speech__Azure__Region = "eastus"
+  dotnet run --project .\KhachThamQuan\MaNguon\LopGiaoDien\ThamQuanSocTrang.Web.csproj
+  ```
+
+  Thay `eastus` bằng region của Azure Speech resource; không ghi key vào file cấu hình hay Git.
+- TTS hiện có giọng Azure cho `vi`, `en`, `fr`, `ja`, `ko` và `zh`. Ngôn ngữ khác cần bổ sung voice mapping.
+- Tải file lên qua Admin giới hạn 8 MB mỗi tệp. Các file audio runtime không được commit vào Git; xóa/thay cấu hình sẽ dọn file không còn được tham chiếu.
 
 ### Ảnh địa điểm và ghi công
 
